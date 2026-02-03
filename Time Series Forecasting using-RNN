@@ -1,0 +1,190 @@
+# Advanced Time Series Forecasting with Uncertainty Quantification
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+import matplotlib.pyplot as plt
+from typing import Tuple
+
+#Reproducibility
+SEED = 42
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+#Synthetic Multivariate Time Series Data Generation
+
+def generate_multivariate_time_series(n_steps=1500) -> pd.DataFrame:
+    time = np.arange(n_steps)
+
+    load = 50 + 0.05 * time + 10 * np.sin(2 * np.pi * time / 24)
+    temperature = 20 + 8 * np.sin(2 * np.pi * time / 365)
+    noise = np.random.normal(0, 2 + 0.01 * time, size=n_steps)
+
+    target = load + 0.3 * temperature + noise
+
+    df = pd.DataFrame({
+        "load": load,
+        "temperature": temperature,
+        "target": target
+    })
+    return df
+
+data = generate_multivariate_time_series()
+
+#Dataset Preparation
+
+class TimeSeriesDataset(Dataset):
+    def __init__(self, X, y, seq_len):
+        self.X = X
+        self.y = y
+        self.seq_len = seq_len
+
+    def __len__(self):
+        return len(self.X) - self.seq_len
+
+    def __getitem__(self, idx):
+        return (
+            self.X[idx:idx + self.seq_len],
+            self.y[idx + self.seq_len]
+        )
+
+SEQ_LEN = 30
+BATCH_SIZE = 64
+
+scaler_X = StandardScaler()
+scaler_y = StandardScaler()
+
+X = scaler_X.fit_transform(data[["load", "temperature"]])
+y = scaler_y.fit_transform(data[["target"]]).flatten()
+
+#LSTM Model with Mean & Variance Output
+
+class LSTMForecast(nn.Module):
+    def __init__(self, input_dim, hidden_dim):
+        super().__init__()
+        self.lstm = nn.LSTM(input_dim, hidden_dim, batch_first=True)
+        self.fc_mean = nn.Linear(hidden_dim, 1)
+        self.fc_logvar = nn.Linear(hidden_dim, 1)
+
+    def forward(self, x):
+        out, _ = self.lstm(x)
+        last = out[:, -1, :]
+        mean = self.fc_mean(last)
+        log_var = self.fc_logvar(last)
+        return mean, log_var
+
+#Gaussian Negative Log Likelihood Loss
+
+def gaussian_nll(y, mean, log_var):
+    return torch.mean(0.5 * (log_var + (y - mean) ** 2 / torch.exp(log_var)))
+
+#Rolling Origin Cross-Validation
+
+def rolling_origin_splits(X, y, n_splits=3):
+    split_size = len(X) // (n_splits + 1)
+    for i in range(1, n_splits + 1):
+        train_end = split_size * i
+        yield X[:train_end], y[:train_end], X[train_end:], y[train_end:]
+
+#Training Loop
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+def train_model(model, loader, optimizer, scheduler, epochs=20):
+    model.train()
+    for epoch in range(epochs):
+        epoch_loss = 0
+        for xb, yb in loader:
+            xb, yb = xb.to(DEVICE), yb.to(DEVICE)
+
+            optimizer.zero_grad()
+            mean, log_var = model(xb)
+            loss = gaussian_nll(yb.unsqueeze(1), mean, log_var)
+            loss.backward()
+
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+
+            epoch_loss += loss.item()
+
+        scheduler.step()
+        print(f"Epoch {epoch+1}/{epochs}, Loss: {epoch_loss/len(loader):.4f}")
+
+#Evaluation Metrics
+
+def evaluate(model, loader) -> Tuple[float, float, float, float]:
+    model.eval()
+    means, stds, targets = [], [], []
+
+    with torch.no_grad():
+        for xb, yb in loader:
+            xb = xb.to(DEVICE)
+            mean, log_var = model(xb)
+            means.append(mean.cpu().numpy())
+            stds.append(np.exp(0.5 * log_var.cpu().numpy()))
+            targets.append(yb.numpy())
+
+    mean_pred = scaler_y.inverse_transform(np.vstack(means))
+    std_pred = scaler_y.scale_ * np.vstack(stds)
+    y_true = scaler_y.inverse_transform(np.vstack(targets))
+
+    rmse = np.sqrt(mean_squared_error(y_true, mean_pred))
+    mae = mean_absolute_error(y_true, mean_pred)
+
+    lower = mean_pred - 1.645 * std_pred
+    upper = mean_pred + 1.645 * std_pred
+    coverage = np.mean((y_true >= lower) & (y_true <= upper))
+    interval_width = np.mean(upper - lower)
+
+    return rmse, mae, coverage, interval_width
+
+#Cross-Validation Execution
+
+results = []
+
+for X_train, y_train, X_test, y_test in rolling_origin_splits(X, y):
+
+    train_ds = TimeSeriesDataset(X_train, y_train, SEQ_LEN)
+    test_ds = TimeSeriesDataset(X_test, y_test, SEQ_LEN)
+
+    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True)
+    test_loader = DataLoader(test_ds, batch_size=BATCH_SIZE)
+
+    model = LSTMForecast(input_dim=2, hidden_dim=64).to(DEVICE)
+    optimizer = optim.Adam(model.parameters(), lr=0.001)
+    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.5)
+
+    train_model(model, train_loader, optimizer, scheduler)
+
+    metrics = evaluate(model, test_loader)
+    results.append(metrics)
+
+#Final Results Summary
+
+results = np.array(results)
+print("\nFINAL EVALUATION RESULTS")
+print(f"RMSE: {results[:,0].mean():.3f}")
+print(f"MAE: {results[:,1].mean():.3f}")
+print(f"90% Coverage Probability: {results[:,2].mean():.3f}")
+print(f"Mean Interval Width: {results[:,3].mean():.3f}")
+
+#Visualization
+
+plt.figure(figsize=(12,5))
+plt.plot(mean_pred[:200], label="Prediction")
+plt.plot(y_true[:200], label="Actual")
+plt.fill_between(
+    np.arange(200),
+    lower[:200].flatten(),
+    upper[:200].flatten(),
+    alpha=0.3,
+    label="90% Prediction Interval"
+)
+plt.legend()
+plt.title("Forecast with Uncertainty Quantification")
+plt.show()
